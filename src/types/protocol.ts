@@ -147,3 +147,17 @@ export interface BridgeConfig {
   token: string;
   selectedDeviceId: string;
 }
+
+export interface ActiveWriteChannel {
+  serviceUuid: string;
+  characteristicUuid: string;
+  label: string;
+  writeWithoutResponse: boolean;
+}
+
+export interface CommandFeedback {
+  kind: 'ok' | 'error';
+  text: string;
+  hex?: string;
+  timestamp: string;
+}

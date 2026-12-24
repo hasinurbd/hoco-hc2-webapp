@@ -1,4 +1,4 @@
-import { type Dispatch, type SetStateAction, useMemo, useRef, useState } from 'react';
+import { type Dispatch, type SetStateAction, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Battery,
   Bluetooth,
@@ -17,8 +17,10 @@ import {
 import { hexToRgb, type PayloadParams } from '../ble/bytes';
 import { getWebBluetooth } from '../ble/webBluetoothTypes';
 import type {
+  ActiveWriteChannel,
   BleDeviceSummary,
   BridgeConfig,
+  CommandFeedback,
   DashboardBinding,
   LightingEffect,
   ProtocolCommand,
@@ -62,11 +64,19 @@ interface ControllerViewProps {
   onScanBridge: () => Promise<void>;
   onConnect: () => Promise<void>;
   onDisconnect: () => Promise<void>;
-  onRunCommand: (command: ProtocolCommand, valueOrParams?: number | PayloadParams) => Promise<void>;
+  onRunCommand: (
+    command: ProtocolCommand,
+    valueOrParams?: number | PayloadParams,
+  ) => Promise<boolean>;
   onRefreshDeviceInfo: () => Promise<void>;
   batteryLevel: number | null;
   deviceInfo: { manufacturer?: string; model?: string; firmware?: string };
   errorMessage: string | null;
+  availableWriteChannels: ActiveWriteChannel[];
+  activeWriteChannel: ActiveWriteChannel | null;
+  onSelectWriteChannel: (channel: ActiveWriteChannel) => void;
+  commandFeedback: CommandFeedback | null;
+  onOpenGatt: () => void;
   rgbSettings: RgbSettings;
   onChangeRgbSettings: Dispatch<SetStateAction<RgbSettings>>;
 }
@@ -91,6 +101,11 @@ export function ControllerView({
   batteryLevel,
   deviceInfo,
   errorMessage,
+  availableWriteChannels,
+  activeWriteChannel,
+  onSelectWriteChannel,
+  commandFeedback,
+  onOpenGatt,
   rgbSettings,
   onChangeRgbSettings,
 }: ControllerViewProps) {
@@ -105,6 +120,12 @@ export function ControllerView({
   const [activeMode, setActiveMode] = useState<DashboardBinding>('mode.bluetooth');
   const [confirmPower, setConfirmPower] = useState(false);
   const volumeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (volumeTimerRef.current) window.clearTimeout(volumeTimerRef.current);
+    };
+  }, []);
 
   const webBtSupported = useMemo(() => Boolean(getWebBluetooth()), []);
 
@@ -132,11 +153,30 @@ export function ControllerView({
   const volPct = Math.round(((volume - volMin) / Math.max(1, volMax - volMin)) * 100);
 
   const isConnected = Boolean(connectedDevice);
+  const canPlayToggle =
+    byBinding.has('playback.playPause') ||
+    byBinding.has('playback.play') ||
+    byBinding.has('playback.pause');
 
-  const triggerBinding = async (binding: DashboardBinding, params?: number | PayloadParams) => {
+  const triggerBinding = async (
+    binding: DashboardBinding,
+    params?: number | PayloadParams,
+  ): Promise<boolean> => {
     const cmd = byBinding.get(binding);
-    if (!cmd) return;
-    await onRunCommand(cmd, params);
+    if (!cmd) return false;
+    return onRunCommand(cmd, params);
+  };
+
+  const handlePlayToggle = async () => {
+    if (byBinding.has('playback.playPause')) {
+      const ok = await triggerBinding('playback.playPause');
+      if (ok) setIsPlaying((prev) => !prev);
+      return;
+    }
+    const targetBinding: DashboardBinding = isPlaying ? 'playback.pause' : 'playback.play';
+    const fallbackBinding: DashboardBinding = isPlaying ? 'playback.play' : 'playback.pause';
+    const ok = await triggerBinding(byBinding.has(targetBinding) ? targetBinding : fallbackBinding);
+    if (ok) setIsPlaying((prev) => !prev);
   };
 
   const handleVolumeSlide = (nextVal: number) => {
@@ -150,12 +190,21 @@ export function ControllerView({
     }, 65);
   };
 
-  const handleVolumeStep = async (nextVal: number) => {
-    const clamped = Math.max(volMin, Math.min(volMax, nextVal));
+  const handleVolumeStep = async (delta: number) => {
+    if (volumeTimerRef.current) {
+      window.clearTimeout(volumeTimerRef.current);
+      volumeTimerRef.current = null;
+    }
+    const clamped = Math.max(volMin, Math.min(volMax, volume + delta));
     setMuted(clamped === 0);
     setVolume(clamped);
-    if (isConnected) {
+    if (!isConnected) return;
+    if (volSetCmd) {
       await triggerBinding('volume.set', clamped);
+    } else if (delta > 0 && byBinding.has('volume.up')) {
+      await triggerBinding('volume.up');
+    } else if (delta < 0 && byBinding.has('volume.down')) {
+      await triggerBinding('volume.down');
     }
   };
 
@@ -331,9 +380,70 @@ export function ControllerView({
           </div>
         )}
 
+        {isConnected && (
+          <div className="relative z-10 pt-3 border-t border-line flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+              <span className="text-ink-muted whitespace-nowrap">Control Channel</span>
+              {availableWriteChannels.length > 0 ? (
+                <select
+                  aria-label="Active BLE control channel"
+                  value={
+                    activeWriteChannel
+                      ? `${activeWriteChannel.serviceUuid}::${activeWriteChannel.characteristicUuid}`
+                      : ''
+                  }
+                  onChange={(e) => {
+                    const match = availableWriteChannels.find(
+                      (c) => `${c.serviceUuid}::${c.characteristicUuid}` === e.target.value,
+                    );
+                    if (match) onSelectWriteChannel(match);
+                  }}
+                  className="px-2.5 py-1.5 text-xs font-mono bg-canvas border border-line rounded-lg text-ink focus:outline-none focus:border-accent"
+                >
+                  {availableWriteChannels.map((ch) => (
+                    <option
+                      key={`${ch.serviceUuid}::${ch.characteristicUuid}`}
+                      value={`${ch.serviceUuid}::${ch.characteristicUuid}`}
+                    >
+                      {ch.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="text-signal-warn">No writable channel detected</span>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onOpenGatt}
+              className="text-xs text-ink-muted hover:text-ink underline underline-offset-4 whitespace-nowrap"
+            >
+              Inspect GATT
+            </button>
+          </div>
+        )}
+
         {errorMessage && (
           <div role="alert" className="relative z-10 text-xs text-signal-err pt-2 border-t border-line">
             {errorMessage}
+          </div>
+        )}
+
+        {commandFeedback && !errorMessage && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`relative z-10 pt-2 border-t border-line flex flex-wrap items-center justify-between gap-2 text-xs ${
+              commandFeedback.kind === 'error' ? 'text-signal-err' : 'text-signal-ok'
+            }`}
+          >
+            <span className="truncate">{commandFeedback.text}</span>
+            {commandFeedback.hex && (
+              <span className="font-mono tabular-nums text-ink-subtle shrink-0">
+                {commandFeedback.hex}
+              </span>
+            )}
           </div>
         )}
       </section>
@@ -414,11 +524,8 @@ export function ControllerView({
                 </button>
                 <button
                   type="button"
-                  disabled={!isConnected || !byBinding.has('playback.playPause')}
-                  onClick={async () => {
-                    setIsPlaying((prev) => !prev);
-                    await triggerBinding('playback.playPause');
-                  }}
+                  disabled={!isConnected || !canPlayToggle}
+                  onClick={handlePlayToggle}
                   aria-label={isPlaying ? 'Pause' : 'Play'}
                   className="h-12 flex items-center justify-center bg-accent hover:bg-accent-hover rounded-lg text-white disabled:opacity-40 disabled:cursor-not-allowed"
                 >
@@ -515,11 +622,20 @@ export function ControllerView({
             <div className="flex items-center gap-4">
               <button
                 type="button"
-                disabled={!isConnected || !byBinding.has('volume.mute')}
+                disabled={!isConnected || (!byBinding.has('volume.mute') && !volSetCmd)}
                 onClick={async () => {
+                  if (volumeTimerRef.current) {
+                    window.clearTimeout(volumeTimerRef.current);
+                    volumeTimerRef.current = null;
+                  }
                   const next = !muted;
-                  setMuted(next);
-                  await triggerBinding('volume.mute');
+                  if (byBinding.has('volume.mute')) {
+                    const ok = await triggerBinding('volume.mute');
+                    if (ok) setMuted(next);
+                  } else if (volSetCmd) {
+                    const ok = await triggerBinding('volume.set', next ? 0 : Math.max(1, volume));
+                    if (ok) setMuted(next);
+                  }
                 }}
                 aria-label={muted ? 'Unmute' : 'Mute'}
                 className={`p-2.5 rounded-lg border disabled:opacity-40 ${
@@ -545,16 +661,16 @@ export function ControllerView({
               <div className="flex items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  disabled={!isConnected}
-                  onClick={() => handleVolumeStep(volume - 1)}
+                  disabled={!isConnected || (!volSetCmd && !byBinding.has('volume.down'))}
+                  onClick={() => handleVolumeStep(-1)}
                   className="w-9 h-9 text-sm font-mono bg-surface-raised hover:bg-surface-hover border border-line rounded-lg text-ink disabled:opacity-40"
                 >
                   −
                 </button>
                 <button
                   type="button"
-                  disabled={!isConnected}
-                  onClick={() => handleVolumeStep(volume + 1)}
+                  disabled={!isConnected || (!volSetCmd && !byBinding.has('volume.up'))}
+                  onClick={() => handleVolumeStep(1)}
                   className="w-9 h-9 text-sm font-mono bg-surface-raised hover:bg-surface-hover border border-line rounded-lg text-ink disabled:opacity-40"
                 >
                   +
@@ -575,8 +691,8 @@ export function ControllerView({
                     type="button"
                     disabled={!isConnected || !cmd}
                     onClick={async () => {
-                      setActiveEq(opt.binding);
-                      await triggerBinding(opt.binding);
+                      const ok = await triggerBinding(opt.binding);
+                      if (ok) setActiveEq(opt.binding);
                     }}
                     className={`px-4 py-2.5 text-sm font-medium rounded-lg border text-left disabled:opacity-40 whitespace-nowrap ${
                       selected
@@ -603,8 +719,8 @@ export function ControllerView({
                     type="button"
                     disabled={!isConnected || !cmd}
                     onClick={async () => {
-                      setActiveMode(opt.binding);
-                      await triggerBinding(opt.binding);
+                      const ok = await triggerBinding(opt.binding);
+                      if (ok) setActiveMode(opt.binding);
                     }}
                     className={`px-3 py-2 text-xs font-medium rounded-lg border text-center disabled:opacity-40 whitespace-nowrap ${
                       selected

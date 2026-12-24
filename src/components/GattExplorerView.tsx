@@ -12,6 +12,7 @@ import {
 import { bytesToHex, parseInputBytes } from '../ble/bytes';
 import { formatShortUuid } from '../ble/uuids';
 import type {
+  ActiveWriteChannel,
   BleDeviceSummary,
   BleTrafficEntry,
   DiscoveredCharacteristic,
@@ -22,6 +23,8 @@ interface GattExplorerViewProps {
   connectedDevice: BleDeviceSummary | null;
   services: DiscoveredService[];
   discovering: boolean;
+  activeWriteChannel: ActiveWriteChannel | null;
+  onUseForControls: (channel: ActiveWriteChannel) => void;
   onDiscover: () => Promise<void>;
   onConnect: () => Promise<void>;
   onRead: (serviceUuid: string, charUuid: string) => Promise<void>;
@@ -57,6 +60,8 @@ export function GattExplorerView({
   connectedDevice,
   services,
   discovering,
+  activeWriteChannel,
+  onUseForControls,
   onDiscover,
   onConnect,
   onRead,
@@ -301,6 +306,31 @@ export function GattExplorerView({
                         className="flex items-center gap-2 shrink-0"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {!ch.isRestrictedDfu &&
+                          (ch.properties.write || ch.properties.writeWithoutResponse) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onUseForControls({
+                                  serviceUuid: activeService.uuid,
+                                  characteristicUuid: ch.uuid,
+                                  label: `${formatShortUuid(activeService.uuid)} / ${formatShortUuid(ch.uuid)}`,
+                                  writeWithoutResponse: ch.properties.writeWithoutResponse,
+                                })
+                              }
+                              className={`px-3 py-1.5 text-xs font-medium border rounded-lg whitespace-nowrap ${
+                                activeWriteChannel?.serviceUuid === activeService.uuid &&
+                                activeWriteChannel?.characteristicUuid === ch.uuid
+                                  ? 'bg-accent border-accent text-white'
+                                  : 'bg-canvas border-line text-ink hover:bg-surface-hover'
+                              }`}
+                            >
+                              {activeWriteChannel?.serviceUuid === activeService.uuid &&
+                              activeWriteChannel?.characteristicUuid === ch.uuid
+                                ? 'Active Control'
+                                : 'Use for Controls'}
+                            </button>
+                          )}
                         {ch.properties.read && (
                           <button
                             type="button"

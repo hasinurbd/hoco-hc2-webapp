@@ -52,6 +52,31 @@ export interface BleTransport {
   unsubscribe(serviceUuid: string, characteristicUuid: string): Promise<void>;
 }
 
+export const COMMON_VENDOR_SERVICES: string[] = [
+  '00001800-0000-1000-8000-00805f9b34fb',
+  '00001801-0000-1000-8000-00805f9b34fb',
+  '0000180a-0000-1000-8000-00805f9b34fb',
+  '0000180f-0000-1000-8000-00805f9b34fb',
+  '00001812-0000-1000-8000-00805f9b34fb',
+  '00001843-0000-1000-8000-00805f9b34fb',
+  '00001844-0000-1000-8000-00805f9b34fb',
+  '00001848-0000-1000-8000-00805f9b34fb',
+  '00001849-0000-1000-8000-00805f9b34fb',
+  '0000ae00-0000-1000-8000-00805f9b34fb',
+  '0000ae30-0000-1000-8000-00805f9b34fb',
+  '0000ae3a-0000-1000-8000-00805f9b34fb',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '0000ffe5-0000-1000-8000-00805f9b34fb',
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  '0000ffb0-0000-1000-8000-00805f9b34fb',
+  '0000ffc0-0000-1000-8000-00805f9b34fb',
+  '0000ffd0-0000-1000-8000-00805f9b34fb',
+  '0000fee0-0000-1000-8000-00805f9b34fb',
+  '0000fee7-0000-1000-8000-00805f9b34fb',
+  '0000feea-0000-1000-8000-00805f9b34fb',
+  '0000fd00-0000-1000-8000-00805f9b34fb',
+];
+
 export class WebBluetoothTransport implements BleTransport {
   readonly kind: TransportKind = 'web-bluetooth';
   private device: WebBleDevice | null = null;
@@ -59,9 +84,24 @@ export class WebBluetoothTransport implements BleTransport {
   private listeners = new Map<string, (event: Event) => void>();
   private onNotification: ((payload: NotificationPayload) => void) | null = null;
   private disconnectHandler: (() => void) | null = null;
+  private optionalServices: string[] = [];
+  private gattQueue: Promise<unknown> = Promise.resolve();
 
   private keyOf(serviceUuid: string, charUuid: string): string {
     return `${normalizeBleUuid(serviceUuid)}::${normalizeBleUuid(charUuid)}`;
+  }
+
+  /**
+   * Serializes Web Bluetooth GATT requests so rapid slider drags or concurrent
+   * reads never collide with "GATT operation already in progress".
+   */
+  private runExclusive<T>(task: () => Promise<T>): Promise<T> {
+    const result = this.gattQueue.then(task, task);
+    this.gattQueue = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
   }
 
   async connect(
@@ -78,8 +118,12 @@ export class WebBluetoothTransport implements BleTransport {
 
     this.onNotification = onNotification;
     const optionalServices = Array.from(
-      new Set((options.optionalServices ?? []).map((u) => normalizeBleUuid(u))),
+      new Set([
+        ...COMMON_VENDOR_SERVICES,
+        ...(options.optionalServices ?? []).map((u) => normalizeBleUuid(u)),
+      ]),
     );
+    this.optionalServices = optionalServices;
 
     const prefixes = (options.namePrefixes ?? []).map((p) => p.trim()).filter(Boolean);
     const requestOptions: WebBleRequestDeviceOptions =
@@ -116,6 +160,7 @@ export class WebBluetoothTransport implements BleTransport {
       throw new Error('Selected device does not expose a BLE GATT server.');
     }
 
+    this.cleanup();
     await device.gatt.connect();
     this.device = device;
     this.disconnectHandler = () => {
@@ -154,60 +199,80 @@ export class WebBluetoothTransport implements BleTransport {
   }
 
   async discoverServices(): Promise<DiscoveredService[]> {
-    const server = this.device?.gatt;
-    if (!server || !server.connected) {
-      throw new Error('Not connected to a Bluetooth device.');
-    }
-
-    let services: Awaited<ReturnType<typeof server.getPrimaryServices>>;
-    try {
-      services = await server.getPrimaryServices();
-    } catch {
-      return [];
-    }
-
-    const discovered: DiscoveredService[] = [];
-
-    for (const svc of services) {
-      const serviceUuid = normalizeBleUuid(svc.uuid);
-      let rawChars: WebBleRemoteGATTCharacteristic[] = [];
-      try {
-        rawChars = await svc.getCharacteristics();
-      } catch {
-        rawChars = [];
+    return this.runExclusive(async () => {
+      const server = this.device?.gatt;
+      if (!server || !server.connected) {
+        throw new Error('Not connected to a Bluetooth device.');
       }
 
-      const characteristics: DiscoveredCharacteristic[] = rawChars.map((ch) => {
-        const charUuid = normalizeBleUuid(ch.uuid);
-        this.charMap.set(this.keyOf(serviceUuid, charUuid), ch);
-        return {
-          uuid: charUuid,
-          serviceUuid,
-          name: getCharacteristicDisplayName(charUuid),
-          properties: {
-            broadcast: ch.properties.broadcast,
-            read: ch.properties.read,
-            writeWithoutResponse: ch.properties.writeWithoutResponse,
-            write: ch.properties.write,
-            notify: ch.properties.notify,
-            indicate: ch.properties.indicate,
-            authenticatedSignedWrites: ch.properties.authenticatedSignedWrites,
-          },
-          subscribed: this.listeners.has(this.keyOf(serviceUuid, charUuid)),
-          isRestrictedDfu: isRestrictedDfuUuid(charUuid) || isRestrictedDfuUuid(serviceUuid),
-        };
-      });
+      const serviceMap = new Map<
+        string,
+        Awaited<ReturnType<typeof server.getPrimaryService>>
+      >();
 
-      discovered.push({
-        uuid: serviceUuid,
-        name: getServiceDisplayName(serviceUuid),
-        isPrimary: svc.isPrimary,
-        isRestrictedDfu: isRestrictedDfuUuid(serviceUuid),
-        characteristics,
-      });
-    }
+      try {
+        const list = await server.getPrimaryServices();
+        for (const svc of list) {
+          serviceMap.set(normalizeBleUuid(svc.uuid), svc);
+        }
+      } catch {
+        // Fallback to querying individual optional services below
+      }
 
-    return discovered;
+      if (serviceMap.size === 0) {
+        for (const uuid of this.optionalServices) {
+          try {
+            const svc = await server.getPrimaryService(uuid);
+            serviceMap.set(normalizeBleUuid(svc.uuid), svc);
+          } catch {
+            // Service not exposed by this speaker
+          }
+        }
+      }
+
+      const discovered: DiscoveredService[] = [];
+
+      for (const [serviceUuid, svc] of serviceMap.entries()) {
+        let rawChars: WebBleRemoteGATTCharacteristic[] = [];
+        try {
+          rawChars = await svc.getCharacteristics();
+        } catch {
+          rawChars = [];
+        }
+
+        const characteristics: DiscoveredCharacteristic[] = rawChars.map((ch) => {
+          const charUuid = normalizeBleUuid(ch.uuid);
+          const key = this.keyOf(serviceUuid, charUuid);
+          this.charMap.set(key, ch);
+          return {
+            uuid: charUuid,
+            serviceUuid,
+            name: getCharacteristicDisplayName(charUuid),
+            properties: {
+              broadcast: ch.properties.broadcast,
+              read: ch.properties.read,
+              writeWithoutResponse: ch.properties.writeWithoutResponse,
+              write: ch.properties.write,
+              notify: ch.properties.notify,
+              indicate: ch.properties.indicate,
+              authenticatedSignedWrites: ch.properties.authenticatedSignedWrites,
+            },
+            subscribed: this.listeners.has(key),
+            isRestrictedDfu: isRestrictedDfuUuid(charUuid) || isRestrictedDfuUuid(serviceUuid),
+          };
+        });
+
+        discovered.push({
+          uuid: serviceUuid,
+          name: getServiceDisplayName(serviceUuid),
+          isPrimary: svc.isPrimary,
+          isRestrictedDfu: isRestrictedDfuUuid(serviceUuid),
+          characteristics,
+        });
+      }
+
+      return discovered;
+    });
   }
 
   private async resolveCharacteristic(
@@ -230,9 +295,11 @@ export class WebBluetoothTransport implements BleTransport {
   }
 
   async read(serviceUuid: string, characteristicUuid: string): Promise<Uint8Array> {
-    const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
-    const view = await ch.readValue();
-    return dataViewToBytes(view);
+    return this.runExclusive(async () => {
+      const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
+      const view = await ch.readValue();
+      return dataViewToBytes(view);
+    });
   }
 
   async write(
@@ -241,58 +308,72 @@ export class WebBluetoothTransport implements BleTransport {
     bytes: Uint8Array,
     withoutResponse: boolean,
   ): Promise<void> {
-    const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
-    const buffer = bytes.buffer.slice(
-      bytes.byteOffset,
-      bytes.byteOffset + bytes.byteLength,
-    ) as ArrayBuffer;
-    if (withoutResponse && ch.properties.writeWithoutResponse) {
-      if (typeof ch.writeValueWithoutResponse === 'function') {
+    if (isRestrictedDfuUuid(serviceUuid) || isRestrictedDfuUuid(characteristicUuid)) {
+      throw new Error('Writes to firmware update (DFU/OTA) characteristics are blocked.');
+    }
+    return this.runExclusive(async () => {
+      const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
+      const buffer = bytes.buffer.slice(
+        bytes.byteOffset,
+        bytes.byteOffset + bytes.byteLength,
+      ) as ArrayBuffer;
+      if (withoutResponse && ch.properties.writeWithoutResponse) {
+        if (typeof ch.writeValueWithoutResponse === 'function') {
+          await ch.writeValueWithoutResponse(buffer);
+          return;
+        }
+      }
+      if (ch.properties.write && typeof ch.writeValueWithResponse === 'function') {
+        await ch.writeValueWithResponse(buffer);
+        return;
+      }
+      if (ch.properties.writeWithoutResponse && typeof ch.writeValueWithoutResponse === 'function') {
         await ch.writeValueWithoutResponse(buffer);
         return;
       }
-    }
-    if (ch.properties.write && typeof ch.writeValueWithResponse === 'function') {
-      await ch.writeValueWithResponse(buffer);
-      return;
-    }
-    if (ch.properties.writeWithoutResponse && typeof ch.writeValueWithoutResponse === 'function') {
-      await ch.writeValueWithoutResponse(buffer);
-      return;
-    }
-    if (typeof ch.writeValue === 'function') {
-      await ch.writeValue(buffer);
-      return;
-    }
-    throw new Error('Characteristic does not support writing.');
+      if (typeof ch.writeValue === 'function') {
+        await ch.writeValue(buffer);
+        return;
+      }
+      throw new Error('Characteristic does not support writing.');
+    });
   }
 
   async subscribe(serviceUuid: string, characteristicUuid: string): Promise<void> {
-    const key = this.keyOf(serviceUuid, characteristicUuid);
-    if (this.listeners.has(key)) return;
-    const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
-    const listener = (event: Event) => {
-      const target = event.target as WebBleRemoteGATTCharacteristic | null;
-      if (!target?.value || !this.onNotification) return;
-      this.onNotification({
-        serviceUuid: normalizeBleUuid(serviceUuid),
-        characteristicUuid: normalizeBleUuid(characteristicUuid),
-        bytes: dataViewToBytes(target.value),
-      });
-    };
-    ch.addEventListener('characteristicvaluechanged', listener);
-    await ch.startNotifications();
-    this.listeners.set(key, listener);
+    return this.runExclusive(async () => {
+      const key = this.keyOf(serviceUuid, characteristicUuid);
+      if (this.listeners.has(key)) return;
+      const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
+      const listener = (event: Event) => {
+        const target = event.target as WebBleRemoteGATTCharacteristic | null;
+        if (!target?.value || !this.onNotification) return;
+        this.onNotification({
+          serviceUuid: normalizeBleUuid(serviceUuid),
+          characteristicUuid: normalizeBleUuid(characteristicUuid),
+          bytes: dataViewToBytes(target.value),
+        });
+      };
+      ch.addEventListener('characteristicvaluechanged', listener);
+      try {
+        await ch.startNotifications();
+        this.listeners.set(key, listener);
+      } catch (err) {
+        ch.removeEventListener('characteristicvaluechanged', listener);
+        throw err;
+      }
+    });
   }
 
   async unsubscribe(serviceUuid: string, characteristicUuid: string): Promise<void> {
-    const key = this.keyOf(serviceUuid, characteristicUuid);
-    const listener = this.listeners.get(key);
-    if (!listener) return;
-    const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
-    await ch.stopNotifications();
-    ch.removeEventListener('characteristicvaluechanged', listener);
-    this.listeners.delete(key);
+    return this.runExclusive(async () => {
+      const key = this.keyOf(serviceUuid, characteristicUuid);
+      const listener = this.listeners.get(key);
+      if (!listener) return;
+      const ch = await this.resolveCharacteristic(serviceUuid, characteristicUuid);
+      await ch.stopNotifications();
+      ch.removeEventListener('characteristicvaluechanged', listener);
+      this.listeners.delete(key);
+    });
   }
 }
 

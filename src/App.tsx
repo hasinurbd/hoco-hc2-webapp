@@ -37,9 +37,11 @@ import {
   updateProtocolMetadata,
 } from './lib/protocolApi';
 import type {
+  ActiveWriteChannel,
   BleDeviceSummary,
   BleTrafficEntry,
   BridgeConfig,
+  CommandFeedback,
   DiscoveredService,
   ProtocolCommand,
   RgbSettings,
@@ -61,6 +63,57 @@ const NAV_ITEMS: Array<{
 
 const MAX_TRAFFIC_ENTRIES = 120;
 const RGB_STORAGE_KEY = 'hocolink.rgb.v1';
+
+const PREFERRED_VENDOR_SERVICE_ORDER = [
+  '0000ae00-0000-1000-8000-00805f9b34fb',
+  '0000ae30-0000-1000-8000-00805f9b34fb',
+  '0000ae3a-0000-1000-8000-00805f9b34fb',
+  '0000ffe0-0000-1000-8000-00805f9b34fb',
+  '0000fff0-0000-1000-8000-00805f9b34fb',
+  '0000ffe5-0000-1000-8000-00805f9b34fb',
+  '0000fee7-0000-1000-8000-00805f9b34fb',
+  '0000fee0-0000-1000-8000-00805f9b34fb',
+];
+
+function collectWritableChannels(services: DiscoveredService[]): ActiveWriteChannel[] {
+  const list: ActiveWriteChannel[] = [];
+  for (const svc of services) {
+    if (svc.isRestrictedDfu) continue;
+    for (const ch of svc.characteristics) {
+      if (ch.isRestrictedDfu) continue;
+      if (!ch.properties.write && !ch.properties.writeWithoutResponse) continue;
+      list.push({
+        serviceUuid: svc.uuid,
+        characteristicUuid: ch.uuid,
+        label: `${formatShortUuid(svc.uuid)} / ${formatShortUuid(ch.uuid)}`,
+        writeWithoutResponse: ch.properties.writeWithoutResponse,
+      });
+    }
+  }
+  return list;
+}
+
+function pickPreferredWriteChannel(
+  channels: ActiveWriteChannel[],
+  profile: SpeakerProfile,
+): ActiveWriteChannel | null {
+  if (channels.length === 0) return null;
+  const targetSvc = normalizeBleUuid(profile.primaryServiceUuid);
+  const targetCh = normalizeBleUuid(profile.writeCharacteristicUuid);
+  const exact = channels.find(
+    (c) =>
+      normalizeBleUuid(c.serviceUuid) === targetSvc &&
+      normalizeBleUuid(c.characteristicUuid) === targetCh,
+  );
+  if (exact) return exact;
+
+  for (const preferredSvc of PREFERRED_VENDOR_SERVICE_ORDER) {
+    const match = channels.find((c) => normalizeBleUuid(c.serviceUuid) === preferredSvc);
+    if (match) return match;
+  }
+
+  return channels[0];
+}
 
 function loadInitialRgbSettings(): RgbSettings {
   try {
@@ -123,7 +176,10 @@ export function App() {
 
   const [services, setServices] = useState<DiscoveredService[]>([]);
   const [discovering, setDiscovering] = useState(false);
+  const [activeWriteChannel, setActiveWriteChannel] = useState<ActiveWriteChannel | null>(null);
   const [traffic, setTraffic] = useState<BleTrafficEntry[]>([]);
+  const [commandFeedback, setCommandFeedback] = useState<CommandFeedback | null>(null);
+  const feedbackTimerRef = useRef<number | null>(null);
 
   const [batteryLevel, setBatteryLevel] = useState<number | null>(null);
   const [deviceInfo, setDeviceInfo] = useState<{
@@ -136,6 +192,24 @@ export function App() {
     (Partial<ProtocolCommand> & { id?: string }) | null
   >(null);
   const [rgbSettings, setRgbSettings] = useState<RgbSettings>(loadInitialRgbSettings);
+
+  useEffect(() => {
+    return () => {
+      if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    };
+  }, []);
+
+  const showFeedback = useCallback((kind: 'ok' | 'error', text: string, hex?: string) => {
+    if (feedbackTimerRef.current) window.clearTimeout(feedbackTimerRef.current);
+    setCommandFeedback({ kind, text, hex, timestamp: formatTimestamp() });
+    if (kind === 'ok') {
+      feedbackTimerRef.current = window.setTimeout(() => {
+        setCommandFeedback(null);
+      }, 3500);
+    }
+  }, []);
+
+  const availableWriteChannels = collectWritableChannels(services);
 
   useEffect(() => {
     try {
@@ -204,35 +278,51 @@ export function App() {
     [],
   );
 
-  const refreshStandardDeviceInfo = useCallback(async (activeTransport?: BleTransport) => {
-    const t = activeTransport ?? transportRef.current;
-    if (!t) return;
+  const refreshStandardDeviceInfo = useCallback(
+    async (activeTransport?: BleTransport, discoveredOverride?: DiscoveredService[]) => {
+      const t = activeTransport ?? transportRef.current;
+      if (!t) return;
+      const serviceList = discoveredOverride ?? services;
 
-    const tryRead = async (svc: string, ch: string): Promise<Uint8Array | null> => {
-      try {
-        return await t.read(svc, ch);
-      } catch {
-        return null;
+      const hasReadableChar = (svcShort: string, chShort: string): boolean => {
+        if (serviceList.length === 0) return true;
+        const svcNorm = normalizeBleUuid(svcShort);
+        const chNorm = normalizeBleUuid(chShort);
+        const svc = serviceList.find((s) => normalizeBleUuid(s.uuid) === svcNorm);
+        return Boolean(
+          svc?.characteristics.some(
+            (c) => normalizeBleUuid(c.uuid) === chNorm && c.properties.read,
+          ),
+        );
+      };
+
+      const tryRead = async (svc: string, ch: string): Promise<Uint8Array | null> => {
+        if (!hasReadableChar(svc, ch)) return null;
+        try {
+          return await t.read(svc, ch);
+        } catch {
+          return null;
+        }
+      };
+
+      // Sequential reads prevent overlapping Web Bluetooth GATT operations.
+      const batt = await tryRead('180f', '2a19');
+      if (batt && batt.length > 0) {
+        setBatteryLevel(Math.min(100, batt[0]));
       }
-    };
 
-    const batt = await tryRead('180f', '2a19');
-    if (batt && batt.length > 0) {
-      setBatteryLevel(Math.min(100, batt[0]));
-    }
+      const mfg = await tryRead('180a', '2a29');
+      const model = await tryRead('180a', '2a24');
+      const fw = await tryRead('180a', '2a26');
 
-    const [mfg, model, fw] = await Promise.all([
-      tryRead('180a', '2a29'),
-      tryRead('180a', '2a24'),
-      tryRead('180a', '2a26'),
-    ]);
-
-    setDeviceInfo({
-      manufacturer: mfg ? bytesToUtf8(mfg) : undefined,
-      model: model ? bytesToUtf8(model) : undefined,
-      firmware: fw ? bytesToUtf8(fw) : undefined,
-    });
-  }, []);
+      setDeviceInfo({
+        manufacturer: mfg ? bytesToUtf8(mfg) : undefined,
+        model: model ? bytesToUtf8(model) : undefined,
+        firmware: fw ? bytesToUtf8(fw) : undefined,
+      });
+    },
+    [services],
+  );
 
   const handleConnect = async () => {
     if (!profile) return;
@@ -280,6 +370,8 @@ export function App() {
           transportRef.current = null;
           setConnectedDevice(null);
           setServices([]);
+          setActiveWriteChannel(null);
+          setCommandFeedback(null);
           appendTraffic({
             direction: 'info',
             label: 'Disconnected',
@@ -293,26 +385,68 @@ export function App() {
 
       transportRef.current = transport;
       setConnectedDevice(summary);
+      setCommandFeedback(null);
 
-      await discoverGatt(transport);
+      const discovered = await discoverGatt(transport);
+      const channels = collectWritableChannels(discovered);
+      const preferred = pickPreferredWriteChannel(channels, profile);
+      setActiveWriteChannel(preferred);
 
-      try {
-        await transport.subscribe(profile.primaryServiceUuid, profile.notifyCharacteristicUuid);
-        setServices((prev) =>
-          prev.map((svc) => ({
-            ...svc,
-            characteristics: svc.characteristics.map((ch) =>
-              normalizeBleUuid(ch.uuid) === normalizeBleUuid(profile.notifyCharacteristicUuid)
-                ? { ...ch, subscribed: true }
-                : ch,
-            ),
-          })),
-        );
-      } catch {
-        // Optional notify UUID may differ by speaker model
+      const notifyCandidates: Array<{ serviceUuid: string; charUuid: string }> = [];
+      const configuredNotifySvc = normalizeBleUuid(profile.primaryServiceUuid);
+      const configuredNotifyCh = normalizeBleUuid(profile.notifyCharacteristicUuid);
+      for (const svc of discovered) {
+        if (svc.isRestrictedDfu) continue;
+        for (const ch of svc.characteristics) {
+          if (ch.isRestrictedDfu) continue;
+          if (!ch.properties.notify && !ch.properties.indicate) continue;
+          if (
+            normalizeBleUuid(svc.uuid) === configuredNotifySvc &&
+            normalizeBleUuid(ch.uuid) === configuredNotifyCh
+          ) {
+            notifyCandidates.unshift({ serviceUuid: svc.uuid, charUuid: ch.uuid });
+          } else if (
+            (preferred && normalizeBleUuid(svc.uuid) === normalizeBleUuid(preferred.serviceUuid)) ||
+            normalizeBleUuid(ch.uuid) === normalizeBleUuid('2a19')
+          ) {
+            notifyCandidates.push({ serviceUuid: svc.uuid, charUuid: ch.uuid });
+          }
+        }
       }
 
-      await refreshStandardDeviceInfo(transport);
+      const subscribedKeys = new Set<string>();
+      for (const candidate of notifyCandidates.slice(0, 2)) {
+        const key = `${normalizeBleUuid(candidate.serviceUuid)}::${normalizeBleUuid(candidate.charUuid)}`;
+        if (subscribedKeys.has(key)) continue;
+        try {
+          await transport.subscribe(candidate.serviceUuid, candidate.charUuid);
+          subscribedKeys.add(key);
+          setServices((prev) =>
+            prev.map((svc) => ({
+              ...svc,
+              characteristics: svc.characteristics.map((ch) =>
+                normalizeBleUuid(svc.uuid) === normalizeBleUuid(candidate.serviceUuid) &&
+                normalizeBleUuid(ch.uuid) === normalizeBleUuid(candidate.charUuid)
+                  ? { ...ch, subscribed: true }
+                  : ch,
+              ),
+            })),
+          );
+        } catch {
+          // Optional notify UUID may reject subscription on some revisions
+        }
+      }
+
+      await refreshStandardDeviceInfo(transport, discovered);
+
+      if (channels.length === 0) {
+        showFeedback(
+          'error',
+          'Connected, but no writable control characteristic was found on this speaker.',
+        );
+      } else if (preferred) {
+        showFeedback('ok', `Ready on channel ${preferred.label}`);
+      }
     } catch (err) {
       setConnectionError(err instanceof Error ? err.message : 'Connection failed.');
     } finally {
@@ -328,6 +462,8 @@ export function App() {
     }
     setConnectedDevice(null);
     setServices([]);
+    setActiveWriteChannel(null);
+    setCommandFeedback(null);
     setBatteryLevel(null);
     setDeviceInfo({});
   };
@@ -469,20 +605,79 @@ export function App() {
   const handleRunCommand = async (
     command: ProtocolCommand,
     valueOrParams?: number | PayloadParams,
-  ) => {
-    if (!transportRef.current) return;
-    if (command.operation === 'read') {
-      await handleRead(command.serviceUuid, command.characteristicUuid);
-      return;
+  ): Promise<boolean> => {
+    if (!transportRef.current) {
+      showFeedback('error', 'Connect the speaker first.');
+      return false;
     }
-    const bytes = compileCommandPayload(command, valueOrParams);
-    await handleWrite(
-      command.serviceUuid,
-      command.characteristicUuid,
-      bytes,
-      command.operation === 'writeWithoutResponse',
-      command.name,
-    ).catch(() => {});
+
+    if (command.operation === 'read') {
+      try {
+        await handleRead(command.serviceUuid, command.characteristicUuid);
+        showFeedback('ok', `Read ${command.name}`);
+        return true;
+      } catch (err) {
+        showFeedback(
+          'error',
+          err instanceof Error ? err.message : `Failed to read ${command.name}.`,
+        );
+        return false;
+      }
+    }
+
+    let bytes: Uint8Array;
+    try {
+      bytes = compileCommandPayload(command, valueOrParams);
+    } catch (err) {
+      showFeedback(
+        'error',
+        err instanceof Error ? err.message : `Invalid payload for ${command.name}.`,
+      );
+      return false;
+    }
+
+    // Route through the active discovered writable channel when the user selects one
+    // or when the profile's default UUID is absent on this speaker revision.
+    const cmdSvcNorm = normalizeBleUuid(command.serviceUuid);
+    const cmdChNorm = normalizeBleUuid(command.characteristicUuid);
+    const commandExistsOnDevice = availableWriteChannels.some(
+      (c) =>
+        normalizeBleUuid(c.serviceUuid) === cmdSvcNorm &&
+        normalizeBleUuid(c.characteristicUuid) === cmdChNorm,
+    );
+    const target =
+      command.category !== 'telemetry' && activeWriteChannel
+        ? activeWriteChannel
+        : commandExistsOnDevice
+          ? {
+              serviceUuid: command.serviceUuid,
+              characteristicUuid: command.characteristicUuid,
+              writeWithoutResponse: command.operation === 'writeWithoutResponse',
+              label: `${formatShortUuid(command.serviceUuid)} / ${formatShortUuid(command.characteristicUuid)}`,
+            }
+          : activeWriteChannel ?? {
+              serviceUuid: command.serviceUuid,
+              characteristicUuid: command.characteristicUuid,
+              writeWithoutResponse: command.operation === 'writeWithoutResponse',
+              label: `${formatShortUuid(command.serviceUuid)} / ${formatShortUuid(command.characteristicUuid)}`,
+            };
+
+    const hex = bytesToHex(bytes);
+    try {
+      await handleWrite(
+        target.serviceUuid,
+        target.characteristicUuid,
+        bytes,
+        command.operation === 'writeWithoutResponse' ? target.writeWithoutResponse : false,
+        command.name,
+      );
+      showFeedback('ok', `Sent ${command.name} via ${target.label}`, hex);
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : `Failed to send ${command.name}.`;
+      showFeedback('error', `${command.name}: ${msg}`, hex);
+      return false;
+    }
   };
 
   const handleSaveCommand = async (
@@ -705,6 +900,14 @@ export function App() {
                   batteryLevel={batteryLevel}
                   deviceInfo={deviceInfo}
                   errorMessage={connectionError}
+                  availableWriteChannels={availableWriteChannels}
+                  activeWriteChannel={activeWriteChannel}
+                  onSelectWriteChannel={(channel) => {
+                    setActiveWriteChannel(channel);
+                    showFeedback('ok', `Control channel set to ${channel.label}`);
+                  }}
+                  commandFeedback={commandFeedback}
+                  onOpenGatt={() => setSection('gatt')}
                   rgbSettings={rgbSettings}
                   onChangeRgbSettings={setRgbSettings}
                 />
@@ -715,9 +918,27 @@ export function App() {
                   connectedDevice={connectedDevice}
                   services={services}
                   discovering={discovering}
+                  activeWriteChannel={activeWriteChannel}
+                  onUseForControls={(channel) => {
+                    setActiveWriteChannel(channel);
+                    showFeedback('ok', `Control channel set to ${channel.label}`);
+                    setSection('controller');
+                  }}
                   onDiscover={async () => {
                     if (transportRef.current) {
-                      await discoverGatt(transportRef.current);
+                      const discovered = await discoverGatt(transportRef.current);
+                      const channels = collectWritableChannels(discovered);
+                      setActiveWriteChannel((prev) =>
+                        prev &&
+                        channels.some(
+                          (c) =>
+                            normalizeBleUuid(c.serviceUuid) === normalizeBleUuid(prev.serviceUuid) &&
+                            normalizeBleUuid(c.characteristicUuid) ===
+                              normalizeBleUuid(prev.characteristicUuid),
+                        )
+                          ? prev
+                          : pickPreferredWriteChannel(channels, profile),
+                      );
                     }
                   }}
                   onConnect={handleConnect}
@@ -746,9 +967,12 @@ export function App() {
                   }}
                   onOpenNewCommand={() =>
                     setCommandModalDraft({
-                      serviceUuid: profile.primaryServiceUuid,
-                      characteristicUuid: profile.writeCharacteristicUuid,
-                      operation: 'writeWithoutResponse',
+                      serviceUuid: activeWriteChannel?.serviceUuid ?? profile.primaryServiceUuid,
+                      characteristicUuid:
+                        activeWriteChannel?.characteristicUuid ?? profile.writeCharacteristicUuid,
+                      operation: activeWriteChannel?.writeWithoutResponse
+                        ? 'writeWithoutResponse'
+                        : 'write',
                       category: 'custom',
                       status: 'template',
                     })
@@ -758,7 +982,9 @@ export function App() {
                     const updated = await deleteProtocolCommand(id);
                     setProfile(updated);
                   }}
-                  onSendCommand={(cmd) => handleRunCommand(cmd, cmd.defaultValue)}
+                  onSendCommand={async (cmd) => {
+                    await handleRunCommand(cmd, cmd.defaultValue);
+                  }}
                   onImportJson={async (parsed) => {
                     const updated = await importProtocolJson(parsed);
                     setProfile(updated);

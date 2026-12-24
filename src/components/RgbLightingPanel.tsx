@@ -97,6 +97,10 @@ export function RgbLightingPanel({
       effect: prev.effect === 'off' ? 'solid' : prev.effect,
     }));
     if (immediate) {
+      if (colorTimerRef.current) {
+        window.clearTimeout(colorTimerRef.current);
+        colorTimerRef.current = null;
+      }
       if (isConnected && hasRgb) {
         const c = hexToRgb(normalized);
         void onApplyColor(normalized, c.r, c.g, c.b);
@@ -116,7 +120,11 @@ export function RgbLightingPanel({
 
   const handleTogglePower = async () => {
     const nextEnabled = !settings.enabled;
-    setSettings((prev) => ({ ...prev, enabled: nextEnabled }));
+    setSettings((prev) => ({
+      ...prev,
+      enabled: nextEnabled,
+      effect: nextEnabled && prev.effect === 'off' ? 'solid' : prev.effect,
+    }));
     if (isConnected && (nextEnabled ? hasPowerOn : hasPowerOff)) {
       await onTogglePower(nextEnabled);
     }
